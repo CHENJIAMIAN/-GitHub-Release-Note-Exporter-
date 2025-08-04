@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GitHub Release Note Exporter</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; padding: 20px; color: #333; }
+        .container { max-width: 900px; margin: 0 auto; }
+        h1 { text-align: center; color: #1f2328; }
+
+        .controls { background-color: #f6f8fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 16px; margin-bottom: 20px; }
+        .control-group { display: flex; flex-wrap: wrap; gap: 10px 15px; align-items: center; margin-bottom: 15px; }
+        .control-group:last-child { margin-bottom: 0; }
+        .control-group fieldset { border: none; padding: 0; margin: 0; display: contents; }
+        .control-group label { font-weight: 600; flex-shrink: 0; }
+        .control-group input[type="text"], .control-group input[type="password"], .control-group select {
+            padding: 8px 12px; border: 1px solid #d0d7de; border-radius: 6px; font-size: 14px; flex-grow: 1;
+        }
+        .control-group button {
+            padding: 8px 16px; font-size: 14px; font-weight: 600; color: #fff; background-color: #2da44e; border: 1px solid rgba(27, 31, 35, 0.15); border-radius: 6px; cursor: pointer;
+        }
+        .control-group button:hover { background-color: #2c974b; }
+        .control-group button:disabled { background-color: #94d3a2; cursor: not-allowed; }
+        
+        #range-selector { display: none; /* Initially hidden */ }
+        small { color: #57606a; font-size: 12px; flex-basis: 100%; }
+        
+        #status { text-align: center; font-size: 1.1em; padding: 20px; }
+        .release { border-bottom: 1px solid #e1e4e8; padding: 20px 0; }
+        .release:last-child { border-bottom: none; }
+        .release h2 { margin-top: 0; font-size: 1.5em; }
+        .release-meta { color: #57606a; font-size: 0.9em; }
+        .release-body { margin-top: 15px; white-space: pre-wrap; word-wrap: break-word; }
+        .error { color: #d73a49; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <h1>GitHub Release Note Exporter</h1>
+
+        <div class="controls">
+            <div class="control-group">
+                <label for="repo-input">仓库 (owner/repo):</label>
+                <input type="text" id="repo-input" value="mrdoob/three.js" placeholder="e.g., mrdoob/three.js">
+            </div>
+            <div class="control-group">
+                <label for="token-input">GitHub Token:</label>
+                <input type="password" id="token-input" placeholder="ghp_...">
+                <small>为了避免API速率限制。令牌只保存在你的浏览器中，不会被上传。 <a href="https://github.com/settings/tokens/new?scopes=public_repo&description=GitHub%20Release%20Exporter" target="_blank">创建一个</a></small>
+            </div>
+            <div class="control-group">
+                <button id="fetch-btn">获取 Release 日志</button>
+                <button id="export-btn" disabled>导出为 Markdown</button>
+            </div>
+             <div class="control-group" id="range-selector">
+                <fieldset>
+                    <label for="from-version">从:</label>
+                    <select id="from-version"></select>
+                    <label for="to-version">到:</label>
+                    <select id="to-version"></select>
+                </fieldset>
+            </div>
+        </div>
+
+        <div id="status"></div>
+        <div id="releases-container"></div>
+    </div>
+
+    <script>
+        // DOM Elements
+        const repoInput = document.getElementById('repo-input');
+        const tokenInput = document.getElementById('token-input');
+        const fetchBtn = document.getElementById('fetch-btn');
+        const exportBtn = document.getElementById('export-btn');
+        const status = document.getElementById('status');
+        const releasesContainer = document.getElementById('releases-container');
+        const rangeSelector = document.getElementById('range-selector');
+        const fromVersionSelect = document.getElementById('from-version');
+        const toVersionSelect = document.getElementById('to-version');
+
+        // Global state
+        let allReleases = [];
+        let currentlyDisplayedReleases = [];
+        
+        const GITHUB_TOKEN_KEY = 'githubApiToken';
+
+        // --- Event Listeners and Initializers ---
+        document.addEventListener('DOMContentLoaded', loadTokenFromStorage);
+        tokenInput.addEventListener('input', saveTokenToStorage);
+        fetchBtn.addEventListener('click', handleFetchClick);
+        exportBtn.addEventListener('click', handleExportClick);
+        fromVersionSelect.addEventListener('change', handleRangeChange);
+        toVersionSelect.addEventListener('change', handleRangeChange);
+
+        // --- Core Functions ---
+
+        /**
+         * Loads the GitHub token from local storage on page load.
+         */
+        function loadTokenFromStorage() {
+            const savedToken = localStorage.getItem(GITHUB_TOKEN_KEY);
+            if (savedToken) {
+                tokenInput.value = savedToken;
+            }
+        }
+
+        /**
+         * Saves the GitHub token to local storage whenever the input changes.
+         */
+        function saveTokenToStorage() {
+            localStorage.setItem(GITHUB_TOKEN_KEY, tokenInput.value);
+        }
+
+        /**
+         * Main function triggered by the "Fetch" button.
+         */
+        async function handleFetchClick() {
+            const repoName = repoInput.value.trim();
+            if (!repoName.match(/^[a-zA-Z0-9-._]+\/[a-zA-Z0-9-._]+$/)) {
+                status.innerHTML = `<p class="error">请输入有效的仓库名 (格式: owner/repo).</p>`;
+                return;
+            }
+            if (!tokenInput.value.trim()) {
+                status.innerHTML = `<p class="error">请输入你的 GitHub Token.</p>`;
+                return;
+            }
+
+            resetUI();
+            
+            try {
+                allReleases = await fetchAllReleases(repoName);
+                status.innerHTML = `<p>成功获取 ${allReleases.length} 个 releases. 请选择范围.</p>`;
+                
+                if (allReleases.length > 0) {
+                    populateVersionSelectors(allReleases);
+                    handleRangeChange(); 
+                    exportBtn.disabled = false;
+                    rangeSelector.style.display = 'flex';
+                } else {
+                    status.innerHTML = `<p>这个仓库没有找到任何 releases.</p>`;
+                }
+            } catch (error) {
+                status.innerHTML = `<p class="error">获取失败: ${error.message}</p>`;
+                console.error('Failed to fetch releases:', error);
+            } finally {
+                fetchBtn.disabled = false;
+                fetchBtn.textContent = '获取 Release 日志';
+            }
+        }
+
+        /**
+         * Fetches all pages of releases from the GitHub API using the user-provided token.
+         */
+        async function fetchAllReleases(repoName) {
+            let releases = [];
+            let nextUrl = `https://api.github.com/repos/${repoName}/releases?per_page=100`;
+            let pageCount = 1;
+            const token = tokenInput.value.trim();
+            const headers = { 
+                'Accept': 'application/vnd.github.v3+json',
+                'Authorization': `Bearer ${token}`
+            };
+
+            while (nextUrl) {
+                status.innerHTML = `<p>正在获取第 ${pageCount} 页...</p>`;
+                const response = await fetch(nextUrl, { headers });
+                
+                const data = await response.json();
+                if (!response.ok) {
+                    throw new Error(data.message || `HTTP 错误! 状态: ${response.status}`);
+                }
+
+                releases = releases.concat(data);
+                const linkHeader = response.headers.get('Link');
+                const links = parseLinkHeader(linkHeader);
+                nextUrl = links.next;
+                pageCount++;
+            }
+            return releases;
+        }
+
+        // --- Other functions (renderReleases, handleRangeChange, handleExportClick, etc.) remain the same ---
+        // (No changes needed for the functions below this point from the previous version)
+
+        function renderReleases(releasesToRender) {
+            releasesContainer.innerHTML = '';
+            currentlyDisplayedReleases = releasesToRender;
+
+            if (releasesToRender.length === 0) {
+                status.innerHTML = `<p>在所选范围内没有 releases.</p>`;
+                return;
+            }
+            status.innerHTML = `<p>正在显示 ${releasesToRender.length} of ${allReleases.length} 个 releases.</p>`;
+
+            releasesToRender.forEach(release => {
+                const el = document.createElement('div');
+                el.classList.add('release');
+                
+                const bodyHtml = (release.body || 'No description provided.')
+                    .replace(/\r\n/g, '\n')
+                    .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                    .replace(/#(\d+)/g, `<a href="https://github.com/${repoInput.value}/issues/$1" target="_blank">#$1</a>`);
+
+                el.innerHTML = `
+                    <h2>${release.name || release.tag_name}</h2>
+                    <p class="release-meta">
+                        Published on: ${new Date(release.published_at).toLocaleDateString()} | 
+                        Tag: <a href="${release.html_url}" target="_blank">${release.tag_name}</a>
+                    </p>
+                    <div class="release-body">${bodyHtml.replace(/\n/g, '<br>')}</div>`;
+                releasesContainer.appendChild(el);
+            });
+        }
+
+        function populateVersionSelectors(releases) {
+            fromVersionSelect.innerHTML = '<option value="latest">Latest Release</option>';
+            toVersionSelect.innerHTML = '<option value="oldest">Oldest Release</option>';
+            releases.forEach(release => {
+                const option = `<option value="${release.tag_name}">${release.name || release.tag_name}</option>`;
+                fromVersionSelect.innerHTML += option;
+                toVersionSelect.innerHTML += option;
+            });
+        }
+        
+        function handleRangeChange() {
+            const fromTag = fromVersionSelect.value;
+            const toTag = toVersionSelect.value;
+            let fromIndex = fromTag === 'latest' ? 0 : allReleases.findIndex(r => r.tag_name === fromTag);
+            let toIndex = toTag === 'oldest' ? allReleases.length - 1 : allReleases.findIndex(r => r.tag_name === toTag);
+            if (fromIndex === -1 || toIndex === -1) return;
+            if (fromIndex > toIndex) [fromIndex, toIndex] = [toIndex, fromIndex];
+            const filteredReleases = allReleases.slice(fromIndex, toIndex + 1);
+            renderReleases(filteredReleases);
+        }
+
+        function handleExportClick() {
+            const repoName = repoInput.value.replace('/', '_');
+            const from = fromVersionSelect.options[fromVersionSelect.selectedIndex].text;
+            const to = toVersionSelect.options[toVersionSelect.selectedIndex].text;
+            const fileName = `releases_${repoName}_from_${from}_to_${to}.md`;
+            let markdownContent = `# Release Notes for ${repoInput.value}\n\n*Exported on: ${new Date().toUTCString()}*\n\n*Range: ${from} to ${to}*\n\n`;
+            currentlyDisplayedReleases.forEach(release => {
+                markdownContent += `---\n\n`;
+                markdownContent += `## [${release.name || release.tag_name}](${release.html_url})\n\n`;
+                markdownContent += `**Published on:** ${new Date(release.published_at).toISOString().split('T')[0]}\n`;
+                markdownContent += `**Tag:** \`${release.tag_name}\`\n\n`;
+                markdownContent += `${release.body || 'No description provided.'}\n\n`;
+            });
+            downloadFile(markdownContent, fileName, 'text/markdown');
+        }
+
+        function resetUI() {
+            fetchBtn.disabled = true;
+            fetchBtn.textContent = '正在获取...';
+            exportBtn.disabled = true;
+            releasesContainer.innerHTML = '';
+            status.innerHTML = '';
+            rangeSelector.style.display = 'none';
+        }
+
+        function parseLinkHeader(header) {
+            if (!header) return {};
+            const links = {};
+            header.split(',').forEach(part => {
+                const match = part.match(/<([^>]+)>;\s*rel="([^"]+)"/);
+                if (match) links[match[2]] = match[1];
+            });
+            return links;
+        }
+
+        function downloadFile(content, fileName, mimeType) {
+            const a = document.createElement('a');
+            const blob = new Blob([content], { type: mimeType });
+            a.href = URL.createObjectURL(blob);
+            a.download = fileName;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(a.href);
+        }
+    </script>
+
+</body>
+</html>
